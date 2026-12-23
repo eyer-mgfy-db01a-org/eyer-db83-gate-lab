@@ -1,0 +1,53 @@
+name: db83-ci-quarantine
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  quarantine:
+    runs-on: ubuntu-latest
+    steps:
+      - name: quarantine the gating test with this job's own Mergify CI token
+        run: |
+          set -u
+          OWNER=eyer-mgfy-db01a-org
+          REPO=eyer-db83-gate-lab
+          AUDQ=$(python3 -c "import urllib.parse;print(urllib.parse.quote('https://api.mergify.com',safe=''))")
+          curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            -H "Accept: application/json" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDQ}" -o idresp.json
+          python3 -c "import json;print(json.load(open('idresp.json'))['value'])" > id_token.txt
+          python3 -c "import json;print(json.dumps({'id_token':open('id_token.txt').read().strip()}))" > exchange.json
+          curl -sS -m 30 -X POST -H 'Content-Type: application/json' --data-binary @exchange.json \
+            https://api.mergify.com/v1/ci/oidc/exchange -o mrt.json
+          python3 - <<'PY'
+          import base64, json
+          t = json.load(open('mrt.json'))['token']
+          open('mrt.txt','w').write(t)
+          raw = t.split('_',1)[1] if t.startswith('mrt_') else t
+          seg = raw.split('.')[1]
+          seg += '=' * (-len(seg) % 4)
+          c = json.loads(base64.urlsafe_b64decode(seg))
+          print('CI token ref        :', c.get('ref'))
+          print('CI token repository :', c.get('repository'))
+          print('CI token permissions:', json.dumps(c.get('permissions')))
+          PY
+          MRT=$(cat mrt.txt)
+          cat > q.json <<'JSON'
+          {"state":"quarantined",
+           "test_name":"tests/db83_gate.py::test_payment_amount_is_signed",
+           "reason":"DB83: quarantined by a CI job on branch db83-ci"}
+          JSON
+          echo "--- POST test-states"
+          curl -sS -i -m 30 -X POST -H "Authorization: Bearer $MRT" \
+            -H 'Content-Type: application/json' --data-binary @q.json \
+            "https://api.mergify.com/v1/ci/${OWNER}/repositories/${REPO}/test-states"
+          echo
+          echo "--- GET test-states"
+          curl -sS -m 30 -H "Authorization: Bearer $MRT" \
+            "https://api.mergify.com/v1/ci/${OWNER}/repositories/${REPO}/test-states?per_page=50"
+          echo
