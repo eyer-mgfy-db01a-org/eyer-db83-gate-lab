@@ -1,0 +1,15 @@
+queue_rules:
+  - name: db83gated
+    queue_conditions:
+      - base = main
+    merge_conditions:
+      - check-success = db83-tests
+
+pull_request_rules:
+  - name: db83 queue a labelled pull request on the gated main branch
+    conditions:
+      - base = main
+      - label = db83-queue
+    actions:
+      queue:
+        name: db83gated
