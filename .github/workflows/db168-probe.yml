@@ -1,0 +1,99 @@
+name: db168-probe
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mint this job's Mergify CI token and measure what it may do
+        run: |
+          set -u
+          O=eyer-mgfy-db01a-org
+          OWN="${GITHUB_REPOSITORY#*/}"
+          GATE=eyer-db83-gate-lab
+          QUEUELAB=eyer-db85-queue-lab
+          MYSTATE=20ff556d-44db-4c1b-8092-97b41eb506aa
+          VER=2026-11-16
+          echo "DB168 repo=$OWN ref=$GITHUB_REF event=$GITHUB_EVENT_NAME run=$GITHUB_RUN_ID"
+
+          AUDQ=$(python3 -c "import urllib.parse;print(urllib.parse.quote('https://api.mergify.com',safe=''))")
+          curl -sS -m 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            -H "Accept: application/json" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDQ}" -o idresp.json
+          python3 -c "import json;print(json.load(open('idresp.json'))['value'])" > id_token.txt
+          python3 -c "import json;print(json.dumps({'id_token':open('id_token.txt').read().strip()}))" > exchange.json
+          echo "=== EXCHANGE"
+          curl -sS -i -m 30 -X POST -H 'Content-Type: application/json' --data-binary @exchange.json \
+            https://api.mergify.com/v1/ci/oidc/exchange -o exch.txt
+          head -1 exch.txt
+          python3 - <<'PY'
+          import json, re
+          raw = open('exch.txt', 'rb').read().decode('utf-8', 'replace')
+          body = raw.split('\r\n\r\n', 1)[-1]
+          try:
+              d = json.loads(body)
+          except Exception:
+              print('EXCHANGE non-json:', body[:400]); raise SystemExit(0)
+          t = d.get('token')
+          if not t:
+              print('EXCHANGE refused:', json.dumps(d)[:600]); raise SystemExit(0)
+          open('mrt.txt', 'w').write(t)
+          print('token prefix:', t[:4], 'length:', len(t))
+          PY
+          if [ ! -s mrt.txt ]; then echo "DB168: no CI token minted, stopping"; exit 0; fi
+          python3 - <<'PY'
+          import base64, json
+          t = open('mrt.txt').read().strip()
+          raw = t.split('_', 1)[1] if t.startswith(('mrt_', 'mct_')) else t
+          seg = raw.split('.')[1]
+          seg += '=' * (-len(seg) % 4)
+          c = json.loads(base64.urlsafe_b64decode(seg))
+          print('=== CI TOKEN CLAIMS (every key)')
+          for k in sorted(c):
+              print(f'  {k} = {json.dumps(c[k])}')
+          PY
+          MRT=$(cat mrt.txt)
+
+          probe () {
+            TAG="$1"; M="$2"; P="$3"; BODY="${4:-}"
+            echo "--- $TAG :: $M $P"
+            if [ -n "$BODY" ]; then
+              printf '%s' "$BODY" > b.json
+              curl -sS -m 30 -X "$M" -H "Authorization: Bearer $MRT" -H "Content-Type: application/json" \
+                -H "Mergify-Version: $VER" --data-binary @b.json -D h.txt -o r.txt "https://api.mergify.com$P"
+            else
+              curl -sS -m 30 -X "$M" -H "Authorization: Bearer $MRT" -H "Mergify-Version: $VER" \
+                -D h.txt -o r.txt "https://api.mergify.com$P"
+            fi
+            head -1 h.txt
+            grep -iE '^(mergify-version|x-cloud-trace-context):' h.txt | sed 's/^/     /'
+            echo "     bytes: $(wc -c < r.txt)"
+            head -c 700 r.txt; echo
+          }
+
+          echo "=== A: ROUTES THIS TOKEN IS GRANTED (control first, sourced from a success)"
+          probe A1-own-known-tests      GET "/v1/ci/$O/repositories/$OWN/known-tests"
+          probe A2-own-mq-status        GET "/v1/repos/$O/$OWN/merge-queue/status"
+          probe A3-cross-mq-status      GET "/v1/repos/$O/$GATE/merge-queue/status"
+          probe A4-cross-queues         GET "/v1/repos/$O/$QUEUELAB/queues"
+          probe A5-cross-known-tests    GET "/v1/ci/$O/repositories/$GATE/known-tests"
+          probe A6-policies-read        GET "/v1/orgs/$O/oidc/policies"
+
+          echo "=== B: THE QUARANTINE WRITES"
+          probe B1-gate-quarantine POST "/v1/ci/$O/repositories/$GATE/test-states" \
+            "{\"state\":\"quarantined\",\"test_name\":\"tests/db83_gate.py::test_payment_amount_is_signed\",\"reason\":\"DB168 run $GITHUB_RUN_ID from $OWN $GITHUB_REF\"}"
+          probe B2-gate-skipped POST "/v1/ci/$O/repositories/$GATE/test-states" \
+            "{\"state\":\"skipped\",\"test_name\":\"tests/db168_r$GITHUB_RUN_ID.py::t\",\"reason\":\"DB168 run $GITHUB_RUN_ID skipped arm\"}"
+          probe B3-own-quarantine POST "/v1/ci/$O/repositories/$OWN/test-states" \
+            "{\"state\":\"quarantined\",\"test_name\":\"tests/db168_r$GITHUB_RUN_ID.py::own\",\"reason\":\"DB168 run $GITHUB_RUN_ID own repo arm\"}"
+          probe B4-gate-deprecated POST "/v1/ci/$O/repositories/$GATE/quarantines" \
+            "{\"test_name\":\"tests/db168_r$GITHUB_RUN_ID.py::dep\",\"reason\":\"DB168 run $GITHUB_RUN_ID deprecated arm\"}"
+          probe B5-gate-patch PATCH "/v1/ci/$O/repositories/$GATE/test-states/$MYSTATE" \
+            "{\"reason\":\"DB168 run $GITHUB_RUN_ID patch arm\"}"
+          echo "DB168 probe complete"
